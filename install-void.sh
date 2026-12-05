@@ -178,9 +178,8 @@ if [[ "$ENABLE_LVM" == true ]]; then
             ;;
     esac
 
-    mkdir -p /mnt /mnt/home
-    mount -t "$FILESYSTEM" -o noatime "$ROOT_DEVICE" /mnt
-    mount -t "$FILESYSTEM" -o noatime "$HOME_DEVICE" /mnt/home
+    mount -t "$FILESYSTEM" -o noatime "$ROOT_DEVICE" /mnt && sleep 5
+    mount --mkdir -t "$FILESYSTEM" -o noatime "$HOME_DEVICE" /mnt/home
 else
     # Btrfs uses one filesystem with separate root and home subvolumes.
     ROOT_DEVICE="$CRYPT_DEV"
@@ -195,7 +194,7 @@ else
     umount /mnt
     mount -t btrfs -o noatime,subvol=@ "$CRYPT_DEV" /mnt
     mkdir -p /mnt/home
-    mount -t btrfs -o noatime,subvol=@home "$CRYPT_DEV" /mnt/home
+    mount --mkdir -t btrfs -o noatime,subvol=@home "$CRYPT_DEV" /mnt/home
 fi
 
 # EFI System Partition is mounted at /boot for the planned UKI setup.
