@@ -37,6 +37,13 @@ read -r -p 'LUKS mapper name [cryptroot]: ' CRYPT_NAME
 CRYPT_NAME=${CRYPT_NAME:-cryptroot}
 [[ "$CRYPT_NAME" =~ ^[A-Za-z0-9+_.-]{1,64}$ ]] || fail 'Invalid mapper name.'
 
+read -r -p 'LUKS PBKDF memory in MiB [4096]: ' PBKDF_MEMORY_MIB
+PBKDF_MEMORY_MIB=${PBKDF_MEMORY_MIB:-4096}
+[[ "$PBKDF_MEMORY_MIB" =~ ^[1-9][0-9]*$ ]] || fail 'PBKDF memory must be a positive whole number of MiB.'
+(( PBKDF_MEMORY_MIB >= 32 )) || fail 'PBKDF memory must be at least 32 MiB.'
+# cryptsetup takes this value in KiB and treats it as a maximum.
+PBKDF_MEMORY_KIB=$((PBKDF_MEMORY_MIB * 1024))
+
 read -r -p 'Filesystem (ext4, xfs, btrfs): ' FILESYSTEM
 FILESYSTEM=${FILESYSTEM,,}
 case "$FILESYSTEM" in
@@ -60,36 +67,22 @@ read -r -p 'Hostname [void]: ' HOSTNAME
 HOSTNAME=${HOSTNAME:-void}
 [[ "$HOSTNAME" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$ ]] || fail 'Invalid hostname.'
 
-read -r -s -p 'LUKS passphrase: ' LUKS_PASSPHRASE
-printf '\n'
-read -r -s -p 'Confirm LUKS passphrase: ' LUKS_PASSPHRASE_CONFIRM
-printf '\n'
-[[ -n "$LUKS_PASSPHRASE" && "$LUKS_PASSPHRASE" == "$LUKS_PASSPHRASE_CONFIRM" ]] || fail 'LUKS passphrases are empty or do not match.'
-unset LUKS_PASSPHRASE_CONFIRM
-
-read -r -s -p 'Root account password: ' ROOT_PASSWORD
-printf '\n'
-read -r -s -p 'Confirm root account password: ' ROOT_PASSWORD_CONFIRM
-printf '\n'
-[[ -n "$ROOT_PASSWORD" && "$ROOT_PASSWORD" == "$ROOT_PASSWORD_CONFIRM" ]] || fail 'Root passwords are empty or do not match.'
-unset ROOT_PASSWORD_CONFIRM
-
-command -v openssl >/dev/null 2>&1 || fail 'openssl is required to create the root password hash.'
-ROOT_PASSWORD_HASH="$(printf '%s' "$ROOT_PASSWORD" | openssl passwd -6 -stdin)"
-unset ROOT_PASSWORD
-[[ -n "$ROOT_PASSWORD_HASH" ]] || fail 'Could not create the root password hash.'
-
 printf '\n=== Review ===\n'
-printf 'Disk:          %s\nEFI size:      %s GiB\nLinux size:    %s GiB (0 means remaining space)\nLUKS label:    %s\nMapper name:   %s\nFilesystem:    %s\nLVM:           %s\nHostname:      %s\n' \
-    "$DISK" "$EFI_SIZE_GIB" "$LINUX_SIZE_GIB" "$LUKS_LABEL" "$CRYPT_NAME" "$FILESYSTEM" "$ENABLE_LVM" "$HOSTNAME"
+printf 'Disk:          %s\nEFI size:      %s GiB\nLinux size:    %s GiB (0 means remaining space)\nLUKS label:    %s\nMapper name:   %s\nPBKDF memory:  %s MiB\nFilesystem:    %s\nLVM:           %s\nHostname:      %s\n' \
+    "$DISK" "$EFI_SIZE_GIB" "$LINUX_SIZE_GIB" "$LUKS_LABEL" "$CRYPT_NAME" "$PBKDF_MEMORY_MIB" "$FILESYSTEM" "$ENABLE_LVM" "$HOSTNAME"
 lsblk "$DISK"
 printf '\nWARNING: ALL DATA AND PARTITIONS ON %s WILL BE DESTROYED.\n' "$DISK"
 read -r -p "Type ERASE to continue: " CONFIRM
 [[ "$CONFIRM" == ERASE ]] || fail 'Confirmation not given; nothing was changed.'
 unset CONFIRM
 
+# Update the live package manager, then install partitioning and fstab tools.
+# gptfdisk provides sgdisk. xtools provides xgenfstab.
+xbps-install -Su xbps
+xbps-install -y gptfdisk xtools
+
 # Live-environment prerequisites.
-REQUIRED_COMMANDS=(sgdisk udevadm cryptsetup mkfs.vfat xbps-install lsblk)
+REQUIRED_COMMANDS=(sgdisk udevadm cryptsetup mkfs.vfat xbps-install lsblk xgenfstab)
 case "$FILESYSTEM" in
     ext4) REQUIRED_COMMANDS+=(pvcreate vgcreate lvcreate mkfs.ext4) ;;
     xfs) REQUIRED_COMMANDS+=(pvcreate vgcreate lvcreate mkfs.xfs) ;;
@@ -137,30 +130,30 @@ EFI_PART="$(partition_path 1)"
 LINUX_PART="$(partition_path 2)"
 [[ -b "$EFI_PART" && -b "$LINUX_PART" ]] || fail 'The expected partitions did not appear after partitioning.'
 
-# LUKS2 + Argon2id. SHA-512 is used for the LUKS keyslot AF splitter.
-# 4194304 KiB = 4 GiB; cryptsetup treats this as a maximum and may lower it
-# if the live system lacks enough available physical memory.
-printf '%s' "$LUKS_PASSPHRASE" | cryptsetup luksFormat \
+# LUKS2 + Argon2id. cryptsetup prompts for the passphrase on the terminal.
+# SHA-512 is used for the LUKS keyslot AF splitter.
+# PBKDF memory is a maximum in KiB. cryptsetup may lower it if the live
+# system lacks enough available physical memory. The stored cost is what
+# every later unlock must allocate.
+cryptsetup luksFormat \
     --batch-mode \
     --type luks2 \
     --pbkdf argon2id \
     --hash sha512 \
-    --pbkdf-memory 4194304 \
+    --pbkdf-memory "$PBKDF_MEMORY_KIB" \
     --pbkdf-parallel 4 \
     --label "$LUKS_LABEL" \
-    --key-file - \
     "$LINUX_PART"
 # Open with discard + synchronous read/write handling, and store these flags
 # persistently in the LUKS2 metadata for future activations.
-printf '%s' "$LUKS_PASSPHRASE" | cryptsetup open \
+# cryptsetup prompts for the same passphrase again.
+cryptsetup open \
     --type luks \
     --allow-discards \
     --perf-no_read_workqueue \
     --perf-no_write_workqueue \
     --persistent \
-    --key-file - \
     "$LINUX_PART" "$CRYPT_NAME"
-unset LUKS_PASSPHRASE
 
 CRYPT_DEV="/dev/mapper/$CRYPT_NAME"
 LUKS_UUID="$(cryptsetup luksUUID "$LINUX_PART")"
@@ -228,10 +221,11 @@ if [[ "$ENABLE_LVM" == true ]]; then
 fi
 xbps-install -y -S -R https://repo-default.voidlinux.org/current -r /mnt "${PACKAGES[@]}"
 
+# fstab uses filesystem UUIDs and the options from the mounts above.
 xgenfstab -U /mnt > /mnt/etc/fstab
 
-# Save non-secret install settings plus a SHA-512-crypt root password hash.
-# The LUKS passphrase is never written to disk.
+# Save non-secret install settings. The LUKS passphrase is entered only at
+# the cryptsetup prompt and is never stored. Root password is left unset.
 mkdir -p /mnt/root
 {
     printf 'HOSTNAME=%q\n' "$HOSTNAME"
@@ -241,10 +235,8 @@ mkdir -p /mnt/root
     printf 'ROOT_DEVICE=%q\n' "$ROOT_DEVICE"
     printf 'ROOTFS_FLAGS=%q\n' "$ROOTFS_FLAGS"
     printf 'ENABLE_LVM=%q\n' "$ENABLE_LVM"
-    printf 'ROOT_PASSWORD_HASH=%q\n' "$ROOT_PASSWORD_HASH"
 } > /mnt/root/void-install.conf
 chmod 600 /mnt/root/void-install.conf
-unset ROOT_PASSWORD_HASH
 
 # Copy the separate commands-to-run-inside-chroot script into the new system.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
