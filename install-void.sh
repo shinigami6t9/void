@@ -60,6 +60,7 @@ cleanup_logging() {
     fi
     if [[ "$MNT_MOUNTED" == true && -n "$HOST_LOG_FILE" && -f "$HOST_LOG_FILE" ]]; then
         cp -f "$HOST_LOG_FILE" /mnt/log.txt 2>/dev/null || true
+        MNT_MOUNTED=false
     fi
 }
 
@@ -212,7 +213,7 @@ fi
 xbps-install -y gptfdisk xtools
 
 # Live-environment prerequisites.
-REQUIRED_COMMANDS=(sgdisk udevadm cryptsetup mkfs.vfat xbps-install lsblk xgenfstab)
+REQUIRED_COMMANDS=(sgdisk udevadm cryptsetup mkfs.vfat xbps-install lsblk xgenfstab xchroot)
 case "$FILESYSTEM" in
     ext4) REQUIRED_COMMANDS+=(pvcreate vgcreate lvcreate mkfs.ext4) ;;
     xfs) REQUIRED_COMMANDS+=(pvcreate vgcreate lvcreate mkfs.xfs) ;;
@@ -350,10 +351,10 @@ PACKAGES=(
     'base-files>=0.77' ncurses coreutils findutils diffutils libgcc
     dash bash grep gzip file sed gawk less util-linux which tar man-pages
     'mdocml>=1.13.3' shadow e2fsprogs btrfs-progs xfsprogs f2fs-tools dosfstools
-    procps-ng tzdata pciutils usbutils iana-etc openssh NetworkManager
-    kbd iproute2 iputils iw iwd xbps nvi sudo wifi-firmware glibc-locales
+    procps-ng tzdata pciutils usbutils iana-etc openssh
+    kbd iproute2 iputils iw xbps nvi sudo wifi-firmware glibc-locales
     void-artwork traceroute ethtool kmod elogind eudev runit-void
-    removed-packages neovim booster ukify cryptsetup
+    removed-packages cryptsetup
 )
 if [[ "$ENABLE_LVM" == true ]]; then
     PACKAGES+=(lvm2)
@@ -365,28 +366,41 @@ log_section 'Target configuration'
 # fstab uses filesystem UUIDs and the options from the mounts above.
 xgenfstab -U /mnt > /mnt/etc/fstab
 
-# Save non-secret install settings. The LUKS passphrase is entered only at
-# the cryptsetup prompt and is never stored. Root password is left unset.
-mkdir -p /mnt/root
+# Copy the config file (if present) and append resolved runtime settings for
+# chroot. The LUKS passphrase is never stored. Root password is left unset.
+if [[ -f "$CONFIG_FILE" ]]; then
+    cp "$CONFIG_FILE" /mnt/config
+else
+    : > /mnt/config
+fi
 {
-    printf 'HOSTNAME=%q\n' "$HOSTNAME"
-    printf 'FILESYSTEM=%q\n' "$FILESYSTEM"
+    printf '\n# Resolved settings from install-void.sh\n'
+    printf 'DISK=%q\n' "$DISK"
+    printf 'EFI_PART=%q\n' "$EFI_PART"
+    printf 'LINUX_PART=%q\n' "$LINUX_PART"
+    printf 'LUKS_LABEL=%q\n' "$LUKS_LABEL"
     printf 'CRYPT_NAME=%q\n' "$CRYPT_NAME"
     printf 'LUKS_UUID=%q\n' "$LUKS_UUID"
-    printf 'ROOT_DEVICE=%q\n' "$ROOT_DEVICE"
-    printf 'ROOTFS_FLAGS=%q\n' "$ROOTFS_FLAGS"
+    printf 'FILESYSTEM=%q\n' "$FILESYSTEM"
     printf 'ENABLE_LVM=%q\n' "$ENABLE_LVM"
-} > /mnt/root/void-install.conf
-chmod 600 /mnt/root/void-install.conf
+    printf 'ROOT_DEVICE=%q\n' "$ROOT_DEVICE"
+    printf 'HOME_DEVICE=%q\n' "$HOME_DEVICE"
+    printf 'ROOTFS_FLAGS=%q\n' "$ROOTFS_FLAGS"
+    printf 'HOSTNAME=%q\n' "$HOSTNAME"
+} >> /mnt/config
+chmod 600 /mnt/config
 
-# Copy the separate commands-to-run-inside-chroot script into the new system.
-[[ -f "$SCRIPT_DIR/chroot-setup.sh" ]] || fail "Missing $SCRIPT_DIR/chroot-setup.sh"
-cp "$SCRIPT_DIR/chroot-setup.sh" /mnt/root/chroot-setup.sh
-chmod 700 /mnt/root/chroot-setup.sh
+# Copy the chroot configuration script into the new system.
+[[ -f "$SCRIPT_DIR/config.sh" ]] || fail "Missing $SCRIPT_DIR/config.sh"
+cp "$SCRIPT_DIR/config.sh" /mnt/config.sh
+chmod 700 /mnt/config.sh
 
 log_section 'Completion'
 
 printf 'Live-environment stage completed.\n'
 printf 'Root is mounted at /mnt; EFI is mounted at /mnt/boot/efi; home is mounted at /mnt/home.\n'
 printf 'Debug log saved to %s and /mnt/log.txt\n' "$HOST_LOG_FILE"
-printf 'Next: xchroot /mnt, then run /root/chroot-setup.sh\n'
+printf 'Entering chroot (/mnt). Run /config.sh inside the chroot.\n'
+
+cleanup_logging
+exec xchroot /mnt
