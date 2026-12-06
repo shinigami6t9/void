@@ -14,6 +14,55 @@ fail() {
     exit 1
 }
 
+log_section() {
+    printf '\n==================== %s ====================\n' "$1"
+}
+
+LOG_DIR=
+LOG_PIPE=
+TEE_PID=
+HOST_LOG_FILE=
+LOGGING_ACTIVE=false
+MNT_MOUNTED=false
+
+setup_logging() {
+    HOST_LOG_FILE="$SCRIPT_DIR/log.txt"
+    if ! : > "$HOST_LOG_FILE" 2>/dev/null; then
+        HOST_LOG_FILE="/tmp/log.txt"
+        : > "$HOST_LOG_FILE"
+    fi
+
+    LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/void-install-log.XXXXXX")"
+    LOG_PIPE="$LOG_DIR/pipe"
+    mkfifo -m 600 "$LOG_PIPE"
+    tee -i -a "$HOST_LOG_FILE" < "$LOG_PIPE" &
+    TEE_PID=$!
+
+    exec 3>&1 4>&2
+    exec > "$LOG_PIPE" 2>&1
+    LOGGING_ACTIVE=true
+}
+
+cleanup_logging() {
+    trap - ERR
+    if [[ "$LOGGING_ACTIVE" == true ]]; then
+        LOGGING_ACTIVE=false
+        exec 1>&3 2>&4 3>&- 4>&- || true
+        if [[ -n "$TEE_PID" ]]; then
+            wait "$TEE_PID" 2>/dev/null || true
+            TEE_PID=
+        fi
+    fi
+    if [[ -n "$LOG_DIR" ]]; then
+        rm -rf "$LOG_DIR" || true
+        LOG_DIR=
+        LOG_PIPE=
+    fi
+    if [[ "$MNT_MOUNTED" == true && -n "$HOST_LOG_FILE" && -f "$HOST_LOG_FILE" ]]; then
+        cp -f "$HOST_LOG_FILE" /mnt/log.txt 2>/dev/null || true
+    fi
+}
+
 load_config() {
     local file="$1" line key value
     [[ -f "$file" ]] || fail "Config file not found: $file"
@@ -80,6 +129,9 @@ validate_settings() {
 }
 
 trap 'status=$?; printf "\nInstaller stopped (exit %s). The target may be partially configured.\n" "$status" >&2' ERR
+trap cleanup_logging EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 [[ $EUID -eq 0 ]] || fail "Run this script as root."
 
@@ -94,6 +146,7 @@ done
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="$SCRIPT_DIR/config"
+setup_logging
 DISK=
 EFI_SIZE_GIB=
 LINUX_SIZE_GIB=
@@ -109,7 +162,7 @@ if [[ "$USE_CONFIG" == true ]]; then
     load_config "$CONFIG_FILE"
 fi
 
-printf '\n=== Void Linux installation settings ===\n'
+log_section 'Void Linux installation settings'
 if [[ "$USE_CONFIG" == true ]]; then
     printf 'Using config: %s\n' "$CONFIG_FILE"
 fi
@@ -134,7 +187,7 @@ fi
 apply_defaults
 validate_settings
 
-printf '\n=== Review ===\n'
+log_section 'Review'
 printf 'Disk:          %s\nEFI size:      %s GiB\nLinux size:    %s GiB (0 means remaining space)\nLUKS label:    %s\nMapper name:   %s\nPBKDF memory:  %s MiB\nFilesystem:    %s\nLVM:           %s\nHostname:      %s\n' \
     "$DISK" "$EFI_SIZE_GIB" "$LINUX_SIZE_GIB" "$LUKS_LABEL" "$CRYPT_NAME" "$PBKDF_MEMORY_MIB" "$FILESYSTEM" "$ENABLE_LVM" "$HOSTNAME"
 lsblk "$DISK"
@@ -146,6 +199,8 @@ else
     [[ "$CONFIRM" == ERASE ]] || fail 'Confirmation not given; nothing was changed.'
     unset CONFIRM
 fi
+
+log_section 'Live environment tools & checks'
 
 # Update the live package manager, then install partitioning and fstab tools.
 # gptfdisk provides sgdisk. xtools provides xgenfstab.
@@ -179,6 +234,8 @@ while read -r swapdev; do
     fi
 done < <(swapon --noheadings --raw --show=NAME 2>/dev/null || true)
 
+log_section 'Disk partitioning'
+
 # Create a GPT with an EFI System Partition and a Linux LUKS partition.
 if [[ "$LINUX_SIZE_GIB" == 0 ]]; then
     LINUX_END=0
@@ -204,6 +261,8 @@ partition_path() {
 EFI_PART="$(partition_path 1)"
 LINUX_PART="$(partition_path 2)"
 [[ -b "$EFI_PART" && -b "$LINUX_PART" ]] || fail 'The expected partitions did not appear after partitioning.'
+
+log_section 'LUKS encryption'
 
 # LUKS2 + Argon2id. cryptsetup prompts for the passphrase on the terminal.
 # SHA-512 is used for the LUKS keyslot AF splitter.
@@ -233,6 +292,8 @@ cryptsetup open \
 CRYPT_DEV="/dev/mapper/$CRYPT_NAME"
 LUKS_UUID="$(cryptsetup luksUUID "$LINUX_PART")"
 
+log_section 'Filesystems & mounts'
+
 if [[ "$ENABLE_LVM" == true ]]; then
     pvcreate -ff -y "$CRYPT_DEV"
     vgcreate void "$CRYPT_DEV"
@@ -254,6 +315,7 @@ if [[ "$ENABLE_LVM" == true ]]; then
     esac
 
     mount --mkdir -t "$FILESYSTEM" -o noatime "$ROOT_DEVICE" /mnt
+    MNT_MOUNTED=true
     mount --mkdir -t "$FILESYSTEM" -o noatime "$HOME_DEVICE" /mnt/home
 else
     # Btrfs uses one filesystem with separate root and home subvolumes.
@@ -268,6 +330,7 @@ else
     btrfs subvolume create /mnt/@home
     umount /mnt
     mount --mkdir -t btrfs -o "${BTRFS_OPTS},subvol=@" "$CRYPT_DEV" /mnt
+    MNT_MOUNTED=true
     mount --mkdir -t btrfs -o "${BTRFS_OPTS},subvol=@home" "$CRYPT_DEV" /mnt/home
 fi
 
@@ -276,6 +339,8 @@ fi
 mkfs.vfat -F 32 -n BOOT "$EFI_PART"
 mkdir -p /mnt/boot
 mount --mkdir -t vfat -o umask=0077 "$EFI_PART" /mnt/boot/efi
+
+log_section 'Base system installation'
 
 # Copy the live ISO's XBPS trusted keys into the new root.
 mkdir -p /mnt/var/db/xbps/keys
@@ -294,6 +359,8 @@ if [[ "$ENABLE_LVM" == true ]]; then
     PACKAGES+=(lvm2)
 fi
 xbps-install -y -S -R https://repo-default.voidlinux.org/current -r /mnt "${PACKAGES[@]}"
+
+log_section 'Target configuration'
 
 # fstab uses filesystem UUIDs and the options from the mounts above.
 xgenfstab -U /mnt > /mnt/etc/fstab
@@ -317,6 +384,9 @@ chmod 600 /mnt/root/void-install.conf
 cp "$SCRIPT_DIR/chroot-setup.sh" /mnt/root/chroot-setup.sh
 chmod 700 /mnt/root/chroot-setup.sh
 
-printf '\nLive-environment stage completed.\n'
+log_section 'Completion'
+
+printf 'Live-environment stage completed.\n'
 printf 'Root is mounted at /mnt; EFI is mounted at /mnt/boot/efi; home is mounted at /mnt/home.\n'
+printf 'Debug log saved to %s and /mnt/log.txt\n' "$HOST_LOG_FILE"
 printf 'Next: xchroot /mnt, then run /root/chroot-setup.sh\n'
