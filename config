@@ -5,7 +5,7 @@
 # DISK and FILESYSTEM have no interactive default.
 
 # Whole disk. Every partition on it is destroyed.
-DISK=
+DISK=/dev/vda
 
 # EFI partition size in GiB.
 EFI_SIZE_GIB=1
@@ -17,13 +17,13 @@ LUKS_LABEL=void-crypt
 CRYPT_NAME=cryptroot
 
 # Requested maximum Argon2 memory, in MiB. Minimum is 32.
-PBKDF_MEMORY_MIB=4096
+PBKDF_MEMORY_MIB=1024
 
 # ext4, xfs, or btrfs.
 FILESYSTEM=btrfs
 
 # Used when FILESYSTEM is ext4 or xfs. Examples from the interactive prompts.
-ROOT_LV_SIZE=40G
-HOME_LV_SIZE=100G
+ROOT_LV_SIZE=20G
+HOME_LV_SIZE=17G
 
 HOSTNAME=void
