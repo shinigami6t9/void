@@ -1,0 +1,29 @@
+# Settings for: install-void.sh -c
+# The script asks no questions and does not ask for ERASE.
+# cryptsetup still prompts for the LUKS passphrase.
+# Blank optional values use the same defaults as the interactive prompts.
+# DISK and FILESYSTEM have no interactive default.
+
+# Whole disk. Every partition on it is destroyed.
+DISK=
+
+# EFI partition size in GiB.
+EFI_SIZE_GIB=1
+
+# Linux/LUKS partition size in GiB. 0 uses the remaining space.
+LINUX_SIZE_GIB=0
+
+LUKS_LABEL=void-crypt
+CRYPT_NAME=cryptroot
+
+# Requested maximum Argon2 memory, in MiB. Minimum is 32.
+PBKDF_MEMORY_MIB=4096
+
+# ext4, xfs, or btrfs.
+FILESYSTEM=btrfs
+
+# Used when FILESYSTEM is ext4 or xfs. Examples from the interactive prompts.
+ROOT_LV_SIZE=40G
+HOME_LV_SIZE=100G
+
+HOSTNAME=void

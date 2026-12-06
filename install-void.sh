@@ -3,82 +3,157 @@ set -Eeuo pipefail
 
 # Void Linux installer - live environment stage (steps 1-11).
 # This script is destructive. Review every input before confirming.
+#
+# Usage: install-void.sh
+#        install-void.sh -c
+# -c reads the config file next to this script and asks no questions.
+# cryptsetup still prompts for the LUKS passphrase.
 
 fail() {
     printf 'ERROR: %s\n' "$*" >&2
     exit 1
 }
 
+load_config() {
+    local file="$1" line key value
+    [[ -f "$file" ]] || fail "Config file not found: $file"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+        [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] || fail "Invalid config line: $line"
+        key="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]}"
+        if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
+            value="${BASH_REMATCH[1]}"
+        fi
+        case "$key" in
+            DISK|EFI_SIZE_GIB|LINUX_SIZE_GIB|LUKS_LABEL|CRYPT_NAME|PBKDF_MEMORY_MIB|FILESYSTEM|ROOT_LV_SIZE|HOME_LV_SIZE|HOSTNAME)
+                printf -v "$key" '%s' "$value"
+                ;;
+            *) fail "Unknown config key: $key" ;;
+        esac
+    done < "$file"
+}
+
+apply_defaults() {
+    EFI_SIZE_GIB=${EFI_SIZE_GIB:-1}
+    LINUX_SIZE_GIB=${LINUX_SIZE_GIB:-0}
+    LUKS_LABEL=${LUKS_LABEL:-void-crypt}
+    CRYPT_NAME=${CRYPT_NAME:-cryptroot}
+    PBKDF_MEMORY_MIB=${PBKDF_MEMORY_MIB:-4096}
+    HOSTNAME=${HOSTNAME:-void}
+    FILESYSTEM=${FILESYSTEM,,}
+}
+
+validate_settings() {
+    [[ -n "$DISK" ]] || fail 'DISK is required.'
+    [[ -b "$DISK" ]] || fail "Not a block device: $DISK"
+    DISK="$(readlink -f -- "$DISK")"
+    [[ "$(lsblk -dn -o TYPE "$DISK")" == 'disk' ]] || fail "Select a whole disk, not a partition."
+
+    [[ "$EFI_SIZE_GIB" =~ ^[1-9][0-9]*$ ]] || fail 'EFI size must be a positive whole number of GiB.'
+    [[ "$LINUX_SIZE_GIB" =~ ^(0|[1-9][0-9]*)$ ]] || fail 'Linux size must be 0 or a positive whole number of GiB.'
+    [[ "$LUKS_LABEL" =~ ^[A-Za-z0-9._-]{1,48}$ ]] || fail 'Use 1-48 letters, numbers, dots, underscores, or hyphens for the LUKS label.'
+    [[ "$CRYPT_NAME" =~ ^[A-Za-z0-9+_.-]{1,64}$ ]] || fail 'Invalid mapper name.'
+    [[ "$PBKDF_MEMORY_MIB" =~ ^[1-9][0-9]*$ ]] || fail 'PBKDF memory must be a positive whole number of MiB.'
+    (( PBKDF_MEMORY_MIB >= 32 )) || fail 'PBKDF memory must be at least 32 MiB.'
+    # cryptsetup takes this value in KiB and treats it as a maximum.
+    PBKDF_MEMORY_KIB=$((PBKDF_MEMORY_MIB * 1024))
+
+    case "$FILESYSTEM" in
+        ext4|xfs|btrfs) ;;
+        *) fail 'Filesystem must be ext4, xfs, or btrfs.' ;;
+    esac
+
+    if [[ "$FILESYSTEM" != btrfs ]]; then
+        [[ "$ROOT_LV_SIZE" =~ ^[1-9][0-9]*[GgMmTt]$ ]] || fail 'Root LV size must look like 40G, 500M, or 1T.'
+        [[ "$HOME_LV_SIZE" =~ ^[1-9][0-9]*[GgMmTt]$ ]] || fail 'Home LV size must look like 100G, 500M, or 1T.'
+        ENABLE_LVM=true
+    else
+        ENABLE_LVM=false
+    fi
+
+    [[ "$HOSTNAME" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$ ]] || fail 'Invalid hostname.'
+}
+
 trap 'status=$?; printf "\nInstaller stopped (exit %s). The target may be partially configured.\n" "$status" >&2' ERR
 
 [[ $EUID -eq 0 ]] || fail "Run this script as root."
 
-printf '\n=== Void Linux installation settings ===\n'
-lsblk -d -o NAME,SIZE,MODEL,TYPE 2>/dev/null || true
+USE_CONFIG=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -c) USE_CONFIG=true ;;
+        *) fail "Unknown argument: $1" ;;
+    esac
+    shift
+done
 
-read -r -p 'Target disk (example: /dev/sda or /dev/nvme0n1): ' DISK
-[[ -b "$DISK" ]] || fail "Not a block device: $DISK"
-DISK="$(readlink -f -- "$DISK")"
-[[ "$(lsblk -dn -o TYPE "$DISK")" == 'disk' ]] || fail "Select a whole disk, not a partition."
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_FILE="$SCRIPT_DIR/config"
+DISK=
+EFI_SIZE_GIB=
+LINUX_SIZE_GIB=
+LUKS_LABEL=
+CRYPT_NAME=
+PBKDF_MEMORY_MIB=
+FILESYSTEM=
+ROOT_LV_SIZE=
+HOME_LV_SIZE=
+HOSTNAME=
 
-read -r -p 'EFI partition size in GiB [1]: ' EFI_SIZE_GIB
-EFI_SIZE_GIB=${EFI_SIZE_GIB:-1}
-[[ "$EFI_SIZE_GIB" =~ ^[1-9][0-9]*$ ]] || fail 'EFI size must be a positive whole number of GiB.'
-
-read -r -p 'Linux/LUKS partition size in GiB [0 = all remaining space]: ' LINUX_SIZE_GIB
-LINUX_SIZE_GIB=${LINUX_SIZE_GIB:-0}
-[[ "$LINUX_SIZE_GIB" =~ ^(0|[1-9][0-9]*)$ ]] || fail 'Linux size must be 0 or a positive whole number of GiB.'
-
-read -r -p 'LUKS label [void-crypt]: ' LUKS_LABEL
-LUKS_LABEL=${LUKS_LABEL:-void-crypt}
-[[ "$LUKS_LABEL" =~ ^[A-Za-z0-9._-]{1,48}$ ]] || fail 'Use 1-48 letters, numbers, dots, underscores, or hyphens for the LUKS label.'
-
-read -r -p 'LUKS mapper name [cryptroot]: ' CRYPT_NAME
-CRYPT_NAME=${CRYPT_NAME:-cryptroot}
-[[ "$CRYPT_NAME" =~ ^[A-Za-z0-9+_.-]{1,64}$ ]] || fail 'Invalid mapper name.'
-
-read -r -p 'LUKS PBKDF memory in MiB [4096]: ' PBKDF_MEMORY_MIB
-PBKDF_MEMORY_MIB=${PBKDF_MEMORY_MIB:-4096}
-[[ "$PBKDF_MEMORY_MIB" =~ ^[1-9][0-9]*$ ]] || fail 'PBKDF memory must be a positive whole number of MiB.'
-(( PBKDF_MEMORY_MIB >= 32 )) || fail 'PBKDF memory must be at least 32 MiB.'
-# cryptsetup takes this value in KiB and treats it as a maximum.
-PBKDF_MEMORY_KIB=$((PBKDF_MEMORY_MIB * 1024))
-
-read -r -p 'Filesystem (ext4, xfs, btrfs): ' FILESYSTEM
-FILESYSTEM=${FILESYSTEM,,}
-case "$FILESYSTEM" in
-    ext4|xfs|btrfs) ;;
-    *) fail 'Filesystem must be ext4, xfs, or btrfs.' ;;
-esac
-
-if [[ "$FILESYSTEM" != btrfs ]]; then
-    read -r -p 'Root logical volume size (example: 40G): ' ROOT_LV_SIZE
-    read -r -p 'Home logical volume size (example: 100G): ' HOME_LV_SIZE
-    [[ "$ROOT_LV_SIZE" =~ ^[1-9][0-9]*[GgMmTt]$ ]] || fail 'Root LV size must look like 40G, 500M, or 1T.'
-    [[ "$HOME_LV_SIZE" =~ ^[1-9][0-9]*[GgMmTt]$ ]] || fail 'Home LV size must look like 100G, 500M, or 1T.'
-    ENABLE_LVM=true
-else
-    ROOT_LV_SIZE=''
-    HOME_LV_SIZE=''
-    ENABLE_LVM=false
+if [[ "$USE_CONFIG" == true ]]; then
+    load_config "$CONFIG_FILE"
 fi
 
-read -r -p 'Hostname [void]: ' HOSTNAME
-HOSTNAME=${HOSTNAME:-void}
-[[ "$HOSTNAME" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$ ]] || fail 'Invalid hostname.'
+printf '\n=== Void Linux installation settings ===\n'
+if [[ "$USE_CONFIG" == true ]]; then
+    printf 'Using config: %s\n' "$CONFIG_FILE"
+fi
+lsblk -d -o NAME,SIZE,MODEL,TYPE 2>/dev/null || true
+
+if [[ "$USE_CONFIG" == false ]]; then
+    read -r -p 'Target disk (example: /dev/sda or /dev/nvme0n1): ' DISK
+    read -r -p 'EFI partition size in GiB [1]: ' EFI_SIZE_GIB
+    read -r -p 'Linux/LUKS partition size in GiB [0 = all remaining space]: ' LINUX_SIZE_GIB
+    read -r -p 'LUKS label [void-crypt]: ' LUKS_LABEL
+    read -r -p 'LUKS mapper name [cryptroot]: ' CRYPT_NAME
+    read -r -p 'LUKS PBKDF memory in MiB [4096]: ' PBKDF_MEMORY_MIB
+    read -r -p 'Filesystem (ext4, xfs, btrfs): ' FILESYSTEM
+    FILESYSTEM=${FILESYSTEM,,}
+    if [[ "$FILESYSTEM" != btrfs ]]; then
+        read -r -p 'Root logical volume size (example: 40G): ' ROOT_LV_SIZE
+        read -r -p 'Home logical volume size (example: 100G): ' HOME_LV_SIZE
+    fi
+    read -r -p 'Hostname [void]: ' HOSTNAME
+fi
+
+apply_defaults
+validate_settings
 
 printf '\n=== Review ===\n'
 printf 'Disk:          %s\nEFI size:      %s GiB\nLinux size:    %s GiB (0 means remaining space)\nLUKS label:    %s\nMapper name:   %s\nPBKDF memory:  %s MiB\nFilesystem:    %s\nLVM:           %s\nHostname:      %s\n' \
     "$DISK" "$EFI_SIZE_GIB" "$LINUX_SIZE_GIB" "$LUKS_LABEL" "$CRYPT_NAME" "$PBKDF_MEMORY_MIB" "$FILESYSTEM" "$ENABLE_LVM" "$HOSTNAME"
 lsblk "$DISK"
 printf '\nWARNING: ALL DATA AND PARTITIONS ON %s WILL BE DESTROYED.\n' "$DISK"
-read -r -p "Type ERASE to continue: " CONFIRM
-[[ "$CONFIRM" == ERASE ]] || fail 'Confirmation not given; nothing was changed.'
-unset CONFIRM
+if [[ "$USE_CONFIG" == true ]]; then
+    printf 'Config mode continues without a confirmation prompt.\n'
+else
+    read -r -p "Type ERASE to continue: " CONFIRM
+    [[ "$CONFIRM" == ERASE ]] || fail 'Confirmation not given; nothing was changed.'
+    unset CONFIRM
+fi
 
 # Update the live package manager, then install partitioning and fstab tools.
 # gptfdisk provides sgdisk. xtools provides xgenfstab.
-xbps-install -Su xbps
+if [[ "$USE_CONFIG" == true ]]; then
+    xbps-install -Syu xbps
+else
+    xbps-install -Su xbps
+fi
 xbps-install -y gptfdisk xtools
 
 # Live-environment prerequisites.
@@ -178,29 +253,29 @@ if [[ "$ENABLE_LVM" == true ]]; then
             ;;
     esac
 
-    mount -t "$FILESYSTEM" -o noatime "$ROOT_DEVICE" /mnt && sleep 5
+    mount --mkdir -t "$FILESYSTEM" -o noatime "$ROOT_DEVICE" /mnt
     mount --mkdir -t "$FILESYSTEM" -o noatime "$HOME_DEVICE" /mnt/home
 else
     # Btrfs uses one filesystem with separate root and home subvolumes.
     ROOT_DEVICE="$CRYPT_DEV"
     HOME_DEVICE="$CRYPT_DEV"
-    ROOTFS_FLAGS='ro,noatime,subvol=@'
+    BTRFS_OPTS='noatime,discard=async,compress=zstd:1'
+    ROOTFS_FLAGS="ro,${BTRFS_OPTS},subvol=@"
 
     mkfs.btrfs -f -L Root "$CRYPT_DEV"
-    mkdir -p /mnt
-    mount -t btrfs -o noatime,subvolid=5 "$CRYPT_DEV" /mnt
+    mount --mkdir -t btrfs -o noatime,subvolid=5 "$CRYPT_DEV" /mnt
     btrfs subvolume create /mnt/@
     btrfs subvolume create /mnt/@home
     umount /mnt
-    mount -t btrfs -o noatime,subvol=@ "$CRYPT_DEV" /mnt
-    mkdir -p /mnt/home
-    mount --mkdir -t btrfs -o noatime,subvol=@home "$CRYPT_DEV" /mnt/home
+    mount --mkdir -t btrfs -o "${BTRFS_OPTS},subvol=@" "$CRYPT_DEV" /mnt
+    mount --mkdir -t btrfs -o "${BTRFS_OPTS},subvol=@home" "$CRYPT_DEV" /mnt/home
 fi
 
-# EFI System Partition is mounted at /boot for the planned UKI setup.
+# /boot stays on the encrypted root. The ESP is mounted at /boot/efi.
+# mount --mkdir creates only the final directory, so /mnt/boot must exist first.
 mkfs.vfat -F 32 -n BOOT "$EFI_PART"
 mkdir -p /mnt/boot
-mount -t vfat -o umask=0077 "$EFI_PART" /mnt/boot
+mount --mkdir -t vfat -o umask=0077 "$EFI_PART" /mnt/boot/efi
 
 # Copy the live ISO's XBPS trusted keys into the new root.
 mkdir -p /mnt/var/db/xbps/keys
@@ -238,11 +313,10 @@ mkdir -p /mnt/root
 chmod 600 /mnt/root/void-install.conf
 
 # Copy the separate commands-to-run-inside-chroot script into the new system.
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 [[ -f "$SCRIPT_DIR/chroot-setup.sh" ]] || fail "Missing $SCRIPT_DIR/chroot-setup.sh"
 cp "$SCRIPT_DIR/chroot-setup.sh" /mnt/root/chroot-setup.sh
 chmod 700 /mnt/root/chroot-setup.sh
 
 printf '\nLive-environment stage completed.\n'
-printf 'Root is mounted at /mnt; EFI is mounted at /mnt/boot; home is mounted at /mnt/home.\n'
+printf 'Root is mounted at /mnt; EFI is mounted at /mnt/boot/efi; home is mounted at /mnt/home.\n'
 printf 'Next: xchroot /mnt, then run /root/chroot-setup.sh\n'
