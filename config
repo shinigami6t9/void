@@ -20,7 +20,7 @@ CRYPT_NAME=cryptroot
 PBKDF_MEMORY_MIB=1024
 
 # ext4, xfs, or btrfs.
-FILESYSTEM=btrfs
+FILESYSTEM=ext4
 
 # Used when FILESYSTEM is ext4 or xfs. Examples from the interactive prompts.
 ROOT_LV_SIZE=20G
