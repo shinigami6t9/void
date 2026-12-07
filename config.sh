@@ -85,6 +85,10 @@ mkdir -p /etc/xbps.d
 cat <<'EOF' > /etc/xbps.d/99-ignore.conf
 ignorepkg=wpa_supplicant
 ignorepkg=dracut
+ignorepkg=linux-firmware-amd
+ignorepkg=linux-firmware-broadcom
+ignorepkg=linux-firmware-dvb
+ignorepkg=linux-firmware-qualcomm
 EOF
 
 xbps-install -y -S NetworkManager booster dbus neovim ukify systemd-boot-efistub iwd
