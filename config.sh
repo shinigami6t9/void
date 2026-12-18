@@ -88,6 +88,8 @@ ignorepkg=dracut
 ignorepkg=linux-firmware-amd
 ignorepkg=linux-firmware-broadcom
 ignorepkg=linux-firmware-dvb
+ignorepkg=linux-firmware-network
+ignorepkg=linux-firmware-nvidia
 ignorepkg=linux-firmware-qualcomm
 EOF
 
@@ -116,48 +118,48 @@ mkdir -p /etc/systemd
 log_section 'Kernel UKI hook & kernel installation'
 
 mkdir -p /etc/kernel.d/post-install /etc/kernel.d/post-remove
-
 cat <<'EOF' > /etc/kernel.d/post-install/30-ukify
 #!/bin/sh
 set -eu
 
-PKGNAME="$1"
 VERSION="$2"
-
 KERNEL="/boot/vmlinuz-${VERSION}"
-INITRD=
-for candidate in \
-    "/boot/initramfs-${VERSION}.img" \
-    "/boot/booster-${VERSION}.img" \
-    "/boot/initrd-${VERSION}.img" \
-    "/boot/initrd.img-${VERSION}" \
-    "/boot/booster-${VERSION}" \
-    "/boot/initramfs-${VERSION}"
-do
-    if [ -f "$candidate" ]; then
-        INITRD="$candidate"
-        break
-    fi
-done
+INITRD="/boot/initramfs-${VERSION}.img"
 
 [ -f "$KERNEL" ] || exit 0
-[ -n "$INITRD" ] || {
-    printf '30-ukify: initramfs not found for kernel %s\n' "$VERSION" >&2
+[ -f "$INITRD" ] || {
+    printf '30-ukify: Booster initramfs not found for kernel %s: %s\n' "$VERSION" "$INITRD" >&2
     exit 1
 }
 
 UKI_DIR="/boot/efi/EFI/Linux"
-FALLBACK_DIR="/boot/efi/EFI/BOOT"
+EFI_BOOT_DIR="/boot/efi/EFI/BOOT"
 UKI_OUT="${UKI_DIR}/void-${VERSION}.efi"
 
-mkdir -p "$UKI_DIR" "$FALLBACK_DIR"
+mkdir -p "$UKI_DIR" "$EFI_BOOT_DIR"
+TMP_UKI=$(mktemp "${UKI_DIR}/.void-${VERSION}.XXXXXX")
+TMP_BOOT=$(mktemp "${EFI_BOOT_DIR}/.BOOTx64.XXXXXX")
+trap 'rm -f "$TMP_UKI" "$TMP_BOOT"' EXIT HUP INT TERM
+
 ukify build \
     --config=/etc/systemd/ukify.conf \
     --linux="$KERNEL" \
     --initrd="$INITRD" \
-    --output="$UKI_OUT"
+    --output="$TMP_UKI"
+mv -f "$TMP_UKI" "$UKI_OUT"
 
-cp -f "$UKI_OUT" "${FALLBACK_DIR}/BOOTx64.efi"
+LATEST_UKI=
+for candidate in "$UKI_DIR"/void-*.efi; do
+    [ -f "$candidate" ] || continue
+    if [ -z "$LATEST_UKI" ] || [ "$(printf '%s\n%s\n' "$LATEST_UKI" "$candidate" | sort -V | tail -n 1)" = "$candidate" ]; then
+        LATEST_UKI="$candidate"
+    fi
+done
+
+if [ -n "$LATEST_UKI" ]; then
+    cp -f "$LATEST_UKI" "$TMP_BOOT"
+    mv -f "$TMP_BOOT" "${EFI_BOOT_DIR}/BOOTx64.efi"
+fi
 EOF
 chmod 755 /etc/kernel.d/post-install/30-ukify
 
@@ -166,7 +168,28 @@ cat <<'EOF' > /etc/kernel.d/post-remove/30-ukify
 set -eu
 
 VERSION="$2"
-rm -f "/boot/efi/EFI/Linux/void-${VERSION}.efi"
+UKI_DIR="/boot/efi/EFI/Linux"
+EFI_BOOT_DIR="/boot/efi/EFI/BOOT"
+
+rm -f "${UKI_DIR}/void-${VERSION}.efi"
+
+LATEST_UKI=
+for candidate in "$UKI_DIR"/void-*.efi; do
+    [ -f "$candidate" ] || continue
+    if [ -z "$LATEST_UKI" ] || [ "$(printf '%s\n%s\n' "$LATEST_UKI" "$candidate" | sort -V | tail -n 1)" = "$candidate" ]; then
+        LATEST_UKI="$candidate"
+    fi
+done
+
+BOOT_IMAGE="${EFI_BOOT_DIR}/BOOTx64.efi"
+if [ -n "$LATEST_UKI" ]; then
+    TMP_BOOT=$(mktemp "${EFI_BOOT_DIR}/.BOOTx64.XXXXXX")
+    trap 'rm -f "$TMP_BOOT"' EXIT HUP INT TERM
+    cp -f "$LATEST_UKI" "$TMP_BOOT"
+    mv -f "$TMP_BOOT" "$BOOT_IMAGE"
+else
+    rm -f "$BOOT_IMAGE"
+fi
 EOF
 chmod 755 /etc/kernel.d/post-remove/30-ukify
 
@@ -175,7 +198,7 @@ if xbps-query linux >/dev/null 2>&1; then
         [[ -n "$kpkg" ]] && xbps-reconfigure -f "$kpkg"
     done < <(xbps-query -l | awk '$2 ~ /^linux[0-9]+\.[0-9]+-/ {sub(/-[^-]*$/, "", $2); print $2}')
 else
-    xbps-install -y linux
+    xbps-install -y linux-mainline
 fi
 
 log_section 'Completion'
