@@ -93,6 +93,13 @@ ignorepkg=linux-firmware-nvidia
 ignorepkg=linux-firmware-qualcomm
 EOF
 
+
+cat <<'EOF' > /etc/xbps.d/brave-origin.conf
+repository=https://shinigami6t9.github.io/brave-origin-void/repo
+EOF
+
+
+
 xbps-install -y -S NetworkManager booster dbus neovim ukify systemd-boot-efistub iwd
 
 log_section 'Booster & UKI configuration'
