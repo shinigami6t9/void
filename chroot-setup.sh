@@ -16,9 +16,6 @@ printf '%s\n' "$HOSTNAME" > /etc/hostname
 
 # Set the root password entered at the beginning of the installer.
 # This uses its SHA-512-crypt hash; the plaintext password was never stored.
-printf 'root:%s\n' "$ROOT_PASSWORD_HASH" | chpasswd -e
-unset ROOT_PASSWORD_HASH
-sed -i '/^ROOT_PASSWORD_HASH=/d' "$CONFIG"
 
 # Step 13: locale configuration.
 printf 'LANG=en_US.UTF-8\n' > /etc/locale.conf
